@@ -1,29 +1,84 @@
-LFDown.jl
-=======
+# LFDown.jl
 
-Quick package to downsample MR data to simulate low-field type conditions according to an extensible Fourier scheme.
+**LFDown.jl** is a Julia package for downsampling MR data to simulate
+low-field MRI acquisition conditions using an extensible Fourier-based sampling scheme.
 
+The package operates directly on 3D or 4D NIfTI volumes, matching the physical
+field-of-view (FOV) of a target image before applying trajectory-based undersampling.
 
-Inputs:     3D or 4D NIfTI to downsample (--input) OR a set of NIfTI files matching a pattern (--glob)
-            3D or 4D NIfTI to use as a target FOV (--target)
-            Trajectory files (--traj_file) unimplemented, will take a 4D array of trajectory positions
+---
 
-Args:       Trajectory axes (--traj_axes) specifying which dimensions of trajectory relate to which dimensions of the NIfTI
-            OR
-            Trajectory specification (--traj_spec) specifying a scheme for a trajectory, e.g. radial lines, poisson undersampling etc
-            both presently unimplemented
+## Features
 
-Outputs:    SINGLE output filename (only valid for single --input; not allowed with --glob)
-            OR
-            Output directory (--outdir) (recommended when using --glob). Defaults to each input's directory 
-            EXTENSIBLE WITH
-            Suffix (--suffix) appended to the end of each converted file
-        
+- Works with single NIfTI files or batches via glob patterns
+- Matches physical FOV (not just array size) to a target NIfTI
+- Supports 3D and 4D data
 
-```
+---
+
+## Inputs
+
+### Required
+- **Input NIfTI**  
+  - Single file: `--input`
+  - Multiple files: `--glob`
+
+- **Target NIfTI**  
+  - `--target`  
+  Defines the reference FOV and orientation.
+
+### Trajectory (currently unimplemented)
+- **Trajectory file**  
+  - `--traj_file`  
+  Intended to accept a 4D array of k-space trajectory positions.
+
+**OR**
+
+- **Trajectory specification string**  
+  - `--traj_spec`  
+  Describes a parametric trajectory (e.g. radial lines, Poisson undersampling).
+
+---
+
+## Arguments
+
+- **Trajectory axes**  
+  - `--traj_axes`  
+  Specifies which trajectory dimensions correspond to NIfTI axes  
+  (e.g. `xyz`, `xzy`, `yxz`).
+
+> ⚠️ Both trajectory file loading and trajectory specification parsing are
+> placeholders and not yet implemented.
+
+---
+
+## Outputs
+
+You must choose **one** of the following:
+
+### Single-file output
+- `--output`  
+  Valid **only** when using `--input` (not allowed with `--glob`).
+
+### Batch output
+- `--outdir`  
+  Output directory for converted files.  
+  Defaults to each input file’s directory when not specified.
+
+### Optional
+- `--suffix`  
+  Appended to the filename stem of each output file.
+
+---
+
+## Command-line Usage
+
+```text
 usage: downsample_nifti.jl [--input INPUT] [--glob GLOB]
-                        --target TARGET [--traj_file TRAJ_FILE]
-                        [--traj_spec TRAJ_SPEC]
-                        [--traj_axes TRAJ_AXES] [--output OUTPUT]
-                        [--outdir OUTDIR] [--suffix SUFFIX]
-```
+                           --target TARGET
+                           [--traj_file TRAJ_FILE]
+                           [--traj_spec TRAJ_SPEC]
+                           [--traj_axes TRAJ_AXES]
+                           [--output OUTPUT]
+                           [--outdir OUTDIR]
+                           [--suffix SUFFIX]
