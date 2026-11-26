@@ -1,68 +1,183 @@
-LFDown.jl
-=========
+# LFDown.jl
 
-Fourier degradation of 3D/4D MR images to approximate a lower-resolution acquisition. Input and target NIfTIs must already be aligned with corresponding voxel axes. The existing centre crop/pad matches the input's physical FOV to the target without interpolating the input. The target supplies output dimensions, voxel sizes and spatial header geometry; it does not supply signal data.
+Simulate a lower-resolution MR acquisition from a 3D or 4D NIfTI image using Fourier sampling, encoding errors, T2 decay and receiver noise.
 
-## Running
+## Example: degrade an image to match a target acquisition
 
-Install the Julia dependencies once:
+Suppose you have a high-resolution image, `high_field.nii.gz`, and a lower-resolution reference, `target.nii.gz`. You want a degraded image on the reference's voxel grid, with T2 blurring and additional noise.
+
+The input supplies the signal. The target supplies the output dimensions, voxel sizes and spatial header geometry. Both images must already be aligned, with corresponding voxel axes. LFDown centre-crops or pads the input to match the target's physical field of view; it does not register images. The target resolution must be no finer than the FOV-matched input.
+
+Install the dependencies once, from the repository directory:
 
 ```sh
 julia --project=. -e 'using Pkg; Pkg.instantiate()'
+```
+
+Then run:
+
+```sh
+julia --project=. src/cli.jl \
+    --input high_field.nii.gz \
+    --target target.nii.gz \
+    --t2 100 \
+    --echo-spacing 5 \
+    --echo-train-length 32 \
+    --noise-std 0.02 \
+    --seed 42 \
+    --output degraded.nii.gz
+```
+
+This samples a Cartesian k-space grid at the target resolution, applies additional T2 decay over each echo train, adds complex receiver noise, and reconstructs a Float32 magnitude image. T2 and echo spacing are in milliseconds. Noise strength is in absolute signal units: `0.02` is an example to adjust to your input's intensity scale, not a target SNR.
+
+The first echo has zero additional decay time by default. Shift, jitter and nonlinearity are disabled unless requested. For a 4D input, each volume is processed separately and the output retains the volume count.
+
+### Use a measured trajectory and nonlinearity field
+
+Keep the same input and target, and supply an acquisition file and an optional atlas:
+
+```sh
+julia --project=. src/cli.jl \
+    --input high_field.nii.gz \
+    --target target.nii.gz \
+    --traj-file acquisition.h5 \
+    --k-atlas nonlinearity.h5 \
+    --jitter-std 0.00005 \
+    --t2 100 \
+    --noise-std 0.02 \
+    --seed 42 \
+    --output degraded.nii.gz
+```
+
+The acquisition file defines the sampling coordinates. If it includes sample times, those take precedence over the CLI echo-timing settings. Jitter defaults to the phase-encoding plane and stays constant along each readout. The [file formats](#supplementary-file-formats) below describe how to supply trajectories and atlases.
+
+### Local diffantom example
+
+On the development workstation, this uses the target created during validation and generates Cartesian sampling. The target file is a local validation artifact, not bundled with the repository.
+
+```sh
+julia --project=. -t 4 src/cli.jl \
+    --input /cubric/data/c1869192/diffantom/diffusion/vol0000.nii.gz \
+    --target /tmp/lfdown-validation/target.nii.gz \
+    --traj-spec cartesian \
+    --traj-axes zxy \
+    --jitter-std 0.00005 \
+    --t2 100 \
+    --noise-std 25 \
+    --seed 42 \
+    --output /tmp/lfdown-validation/diffantom_cartesian.nii.gz
+```
+
+Here `zxy` makes z the readout axis, so the default jitter acts in x and y. The validation target defines a 74 × 66 × 60 output grid.
+
+## CLI reference
+
+Run commands from the repository directory. To display the available flags:
+
+```sh
 julia --project=. src/cli.jl --help
 ```
 
-A Cartesian acquisition with the default artificial T2 decay:
+### Input and output
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `--input FILE` | None | One 3D/4D NIfTI input. Specify exactly one of `--input` or `--glob`. |
+| `--glob PATTERN` | None | Input file pattern. Quote it so the shell does not expand it. Matches are processed in sorted order. |
+| `--target FILE` | Required | NIfTI defining the output grid and spatial header geometry. Its image intensities are unused. |
+| `--output FILE` | Derived filename | Explicit output path, allowed only when one input is selected. |
+| `--outdir DIR` | Each input's directory | Destination for derived filenames. Useful with `--glob`. |
+| `--suffix TEXT` | `_downsampled` | Suffix inserted before `.nii` or `.nii.gz` when deriving output names. |
+| `--complex-output` | Off | Write ComplexF32 output instead of Float32 magnitude. |
+
+For several images:
 
 ```sh
 julia --project=. src/cli.jl \
-    --input high_field.nii.gz --target low_field.nii.gz \
-    --output degraded.nii.gz
+    --glob 'data/*.nii.gz' --target target.nii.gz \
+    --outdir results --suffix _degraded
 ```
 
-A supplied acquisition with encoding errors and receiver noise:
+`--output` takes precedence over derived naming. Outputs cannot overwrite an input, the target, or a selected supplementary file.
 
-```sh
-julia --project=. src/cli.jl \
-    --input high_field.nii.gz --target low_field.nii.gz \
-    --traj-file acquisition.h5 --k-atlas nonlinearity.h5 \
-    --k-shift 0.001 0 0 --jitter-std 0.0001 \
-    --t2 100 --noise-std 0.02 --seed 42 \
-    --output degraded.nii.gz
-```
+### Trajectory and sampling
 
-Synthetic 3D radial sampling is available as `--traj-spec radial:512:128` (512 spokes, 128 samples/spoke). With `radial:512`, the readout length defaults to the largest output dimension. Cartesian sampling is `--traj-spec cartesian`. `--traj-axes xzy` labels coordinate components and the generated scan axes. Older underscore spellings (`--traj_file`, `--traj_spec`, `--traj_axes`) remain accepted.
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `--strategy NAME` | `trajectory` | `trajectory`, `cartesian_nyquist`, or `dummy`; see below. |
+| `--traj-file FILE` | None | LFDown HDF5 acquisition or numeric text trajectory. Mutually exclusive with `--traj-spec`. |
+| `--traj-spec SPEC` | `cartesian` | Generate `cartesian` or `radial:SPOKES[:SAMPLES]` sampling. |
+| `--traj-axes AXES` | `xyz` | Labels the three trajectory components, and the scan axes of generated trajectories, as a permutation of xyz. |
+| `--readout-length N` | Trajectory-dependent | Samples per echo/readout when generating times or grouping jitter offsets. Defaults to the Cartesian readout size, radial spoke size, or first trajectory-axis size for text files. HDF5 dimensions cannot be overridden. |
 
-Use `--glob 'data/*.nii.gz' --outdir results --suffix _degraded` for multiple inputs. A single `--output` is permitted only for a single input. `--complex-output` preserves the complex image; otherwise output is Float32 magnitude. `--strategy cartesian_nyquist` selects the Cartesian pathway explicitly. `--strategy dummy` prints matched dimensions and writes nothing.
+With `trajectory`, no file or specification means a generated Cartesian acquisition. For example, `radial:512:128` generates 512 spherical spokes with 128 samples each. Omitting the sample count uses the largest target dimension.
 
-For Fourier downsampling without additional degradation, use `--t2 Inf`; shift, jitter and noise are already zero by default. Unlike the prototype's normalization, image intensity is preserved across resolution changes and processing a 4D input does not introduce a volume-count scale factor.
+`cartesian_nyquist` selects the Cartesian pathway explicitly. Custom trajectories and axis permutations require `trajectory`. `dummy` prints the FOV-matched dimensions and writes nothing.
 
-## Acquisition model
+For a generated Cartesian acquisition, the first axis in `--traj-axes` is the readout axis. For a supplied file, the flag relabels coordinate components without reordering acquisition samples. The older spellings `--traj_file`, `--traj_spec` and `--traj_axes` are also accepted.
 
-The steps are separate functions, in this order:
+### Relaxation and echo timing
 
-1. Generate/load the nominal trajectory, in acquisition order.
-2. Transform its coordinates using a k-space atlas, then add a fixed shift and Gaussian phase-encoding jitter, held constant along each readout.
-3. Fourier-sample each high-resolution volume at these actual coordinates.
-4. Multiply each sample by `exp(-time_ms / T2_ms)`.
-5. Add complex Gaussian receiver noise to the relaxed samples.
-6. Perform weighted adjoint backprojection at the **nominal** coordinates, then optionally take magnitude.
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `--t2 MS` | `100` | T2 decay constant. Must be positive; `Inf` disables relaxation. |
+| `--echo-spacing MS` | `5` | Time between consecutive echoes when the trajectory has no explicit times. Must be finite and nonnegative. |
+| `--echo-train-length N` | `32` | Echoes per train before generated decay times reset. Must be positive. |
+| `--first-echo-time MS` | `0` | Additional decay time at the first echo of each train. Must be finite and nonnegative. |
 
-Grid-aligned sampling uses FFTW. Other coordinates use NFFT.jl. Input/output frequency coordinates are related through the matched FOV, so a low-resolution acquisition samples the correct central portion of the high-resolution spectrum. Samples outside the input Nyquist range are rejected. Frequencies outside the output Nyquist range alias onto the output grid.
+Explicit trajectory times override the three generated-timing settings. Otherwise, each readout is one echo: with the defaults, decay times are 0, 5, 10, …, 155 ms, then repeat for the next train. Cartesian readouts follow the first trajectory axis; radial readouts follow each spoke.
 
-Defaults are T2 = **100 ms**, echo spacing = **5 ms**, **32 echoes/train**, and an additional first-echo decay time of **0 ms**. Without explicit sample times, each consecutive readout is one echo, and time resets after the specified echo train length. Cartesian readouts follow the first trajectory axis; radial readouts follow each spoke. These are synthetic defaults, not a calibrated scanner protocol. Use acquisition metadata for instrument-specific timing. `--first-echo-time` adds an initial decay offset; `--echo-spacing 0` with the default initial offset disables generated decay. Explicit file times take precedence over these timing flags.
+These are synthetic timing defaults. Use acquisition metadata to model a particular protocol. For Fourier downsampling without additional relaxation, pass `--t2 Inf`.
 
-Thermal receiver noise is not multiplied by the T2 envelope: relaxation changes signal and local SNR. With `--noise-std σ`, each real/imaginary quadrature gets independent noise with standard deviation `σ * noise_scale[j]`. A trajectory's optional noise scales model genuinely heteroscedastic receiver samples. Sampling density and reconstruction weights shape the reconstructed noise covariance. Relaxation alone does not make the absolute variance of additive thermal noise depend on echo time.
+### Encoding errors
 
-Fourier normalization is `sqrt(Nout)/Nin` for acquisition and `sqrt(Nout)/sum(weights)` for backprojection, where N is the spatial voxel count. Full Cartesian sampling therefore preserves constant image intensity, and `noise_std` is also the per-quadrature image noise standard deviation for an unweighted full Cartesian acquisition. Noise levels are absolute signal units, not an automatically estimated SNR; the default is zero so acquisition noise strength is an explicit choice.
+All shifts and jitter amplitudes are in **cycles per output voxel**.
 
-The reconstruction is an adjoint, not an iterative image inverse. With `--density-compensation auto` (default), supplied weights take precedence; otherwise density compensation is estimated from the nominal coordinates. Cartesian nodes use inverse sample multiplicity, while nonuniform nodes use 10 fixed-point iterations (`--density-iterations`). Nonuniform weights use NFFTTools’ [Pipe–Menon density compensation](https://pubmed.ncbi.nlm.nih.gov/10025627/) on the NUFFT interpolation kernel, normalized to mean one. `--density-compensation none` uses supplied weights or unit weights; `estimate` overrides supplied weights. The built-in spherical radial trajectory supplies approximate radius-squared weights. Nonuniform backprojections retain the trajectory's point-spread function and can have biased intensities. Encoding perturbations are shared across volumes in a 4D input; receiver noise is independently drawn for each volume. A seed gives repeatability for the same input order and software environment. A uniform k-shift can mainly affect phase, so complex output is useful when inspecting it.
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `--k-shift DX DY DZ` | `0 0 0` | Fixed shift added to all sampled coordinates in output xyz order. |
+| `--jitter-std SIGMA` | `0` | Gaussian jitter standard deviation along each permitted direction. One offset is drawn per readout and held constant along that line. Must be finite and nonnegative. |
+| `--jitter-axes AXES` | `auto` | With `auto`, restrict jitter to the plane perpendicular to the readout. Alternatively, give a subset of output xyz, such as `xy`, `xz`, or `xyz`. |
+| `--k-atlas FILE` | None | LFDown HDF5 nonlinearity field or a 4D NIfTI vector field. |
+| `--k-atlas-mode MODE` | File mode; `displacement` for NIfTI | Override atlas interpretation with `displacement` or `absolute`. |
 
-Stimulated echoes, RF/B1 imperfections, coil sensitivities and existing high-field image noise are not separately modelled. No registration, motion correction or relaxation correction is performed. The scalar T2 describes additional monoexponential decay, rather than a tissue-specific contrast conversion.
+The atlas transforms nominal k-space coordinates first. The fixed shift and jitter are added afterwards. Reconstruction uses the nominal coordinates to model uncorrected encoding errors.
 
-## Text trajectories
+Compact HDF5 trajectories provide a readout direction. Otherwise, automatic jitter infers it from each readout's endpoints. A single-sample readout needs an explicit direction or `--jitter-axes` override when jitter is enabled. `--traj-axes` affects trajectory components; atlas components and explicit jitter axes always refer to output xyz.
 
-`--traj-file trajectory.csv` also accepts whitespace-delimited text. Each row is one sample:
+### Receiver noise and repeatability
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `--noise-std SIGMA` | `0` | Standard deviation of each real/imaginary noise quadrature, added after relaxation. Must be finite and nonnegative. |
+| `--seed INTEGER` | Unseeded | Seed for repeatable jitter and noise with the same input order and software environment. |
+
+An acquisition file may supply a per-sample `noise_scale`, giving quadrature standard deviation `SIGMA * noise_scale[j]`. Noise levels are absolute signal units; LFDown does not estimate an SNR automatically. For a full unweighted Cartesian acquisition, `SIGMA` is also the per-quadrature image noise standard deviation.
+
+Encoding errors are shared across volumes of a 4D input. Receiver noise is independently drawn for each volume.
+
+### Backprojection and density compensation
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `--density-compensation MODE` | `auto` | `auto`: use supplied weights, otherwise estimate them. `none`: use supplied weights, otherwise ones. `estimate`: estimate weights even if the file supplies them. |
+| `--density-iterations N` | `10` | Positive iteration count for estimated nonuniform density compensation. |
+
+Cartesian density compensation uses inverse sample multiplicity. Nonuniform estimation uses NFFTTools' [Pipe–Menon method](https://pubmed.ncbi.nlm.nih.gov/10025627/) on the NUFFT interpolation kernel. Estimated weights are normalized to mean one. The generated spherical radial trajectory supplies approximate radius-squared weights.
+
+Backprojection is a weighted adjoint, not an iterative image inverse. Nonuniform acquisitions retain their sampling point-spread function and may have biased intensities. A uniform k-shift can mainly affect phase; `--complex-output` is useful when inspecting it.
+
+## Supplementary file formats
+
+### Coordinate and time conventions
+
+Trajectory and atlas coordinates are cycles per **output voxel**, relative to k=0. A Cartesian frequency bin is `integer / output_size` along each axis. Convert cycles/mm by multiplying by the corresponding output voxel size in mm.
+
+Sample times are additional decay times in milliseconds. They must be finite and nonnegative, and can reset between shots. Weights and noise scales must also be finite and nonnegative; weights must have a positive sum.
+
+### Text trajectories
+
+Each row is one sample in acquisition order, with three required coordinate columns and up to three optional columns:
 
 ```text
 # kx ky kz [time_ms [weight [noise_scale]]]
@@ -71,31 +186,67 @@ Stimulated echoes, RF/B1 imperfections, coil sensitivities and existing high-fie
  0.25, 0.00, 0.00, 10, 1, 1
 ```
 
-Coordinates are cycles per **output voxel**, relative to k=0. A Cartesian frequency bin is `integer / output_size` along each axis. Multiply cycles/mm by the corresponding output voxel size in mm to convert units. Times are nonnegative additional decay times in ms and may reset between shots. The optional weight and noise scale must be finite and nonnegative. Blank lines and `#` comments are supported; column headings are not. With no explicit times, `--readout-length` groups samples into echoes (default: the output size along the first trajectory axis).
+Comma or whitespace delimiters, blank lines and `#` comments are supported. Column headings are not. Optional columns must appear in the order shown. Without sample times, the CLI generates them using `--readout-length` and the echo-timing settings.
 
-## HDF5 acquisitions
+### HDF5 trajectories
 
-LFDown files have root attribute `lfdown_version = 1`. Trajectory and nonlinearity groups each have attribute `units = "cycles_per_voxel"`. Coordinates always refer to the target voxel grid. Array dimensions below distinguish the HDF5/C/Python order from Julia's reversed HDF5 order; the coordinate component is contiguous in Julia.
+An LFDown HDF5 file has root attribute `lfdown_version = 1`. Its `trajectory` group has attribute `units = "cycles_per_voxel"`.
+
+Choose one coordinate representation:
+
+| Dataset | HDF5 / Python shape | Julia shape | Purpose |
+| --- | --- | --- | --- |
+| `trajectory/kspace` | `(shot, phase, readout, 3)` | `(3, readout, phase, shot)` | Full sample coordinates. |
+| `trajectory/phase_encode` | `(shot, phase, 3)` | `(3, phase, shot)` | Compact per-line offsets. Use instead of `kspace`. |
+| `trajectory/readout` | `(readout,)` | `(readout,)` | Readout offsets for the compact representation. |
+| `trajectory/readout_length` | Scalar | Scalar | Alternative to `readout`: generate centred Cartesian offsets. |
+| `trajectory/readout_direction` | `(3,)` | `(3,)` | Direction vector required by the compact representation. |
+
+HDF5 arrays reverse dimension order when read in Julia; the coordinate component is contiguous in Julia. Samples flatten with readout varying fastest, then phase, then shot. Here `phase` means successive echo/readout lines within a shot, so it can describe nonuniform phase encodes.
+
+Compact coordinates expand as:
+
+```text
+k[:, sample, phase, shot] = phase_encode[:, phase, shot]
+                         + readout[sample] * readout_direction
+```
+
+A scalar `readout_length = n` generates offsets `(j - floor(n/2))/n` for `j = 0, …, n-1`. Supply an explicit vector for other extents, oversampling or polarity. A stored readout length must agree with the coordinate dimensions.
+
+Optional timing and sample fields:
 
 | Dataset | HDF5 / Python shape | Julia shape |
 | --- | --- | --- |
-| `trajectory/kspace` | `(shot, phase, readout, 3)` | `(3, readout, phase, shot)` |
-| `trajectory/phase_encode` | `(shot, phase, 3)` | `(3, phase, shot)` |
-| `trajectory/readout` | `(readout,)` | `(readout,)` |
-| `trajectory/readout_direction` | `(3,)` | `(3,)` |
 | `trajectory/times_ms` | `(shot, phase, readout)` | `(readout, phase, shot)` |
 | `trajectory/echo_times_ms` | `(shot, phase)` | `(phase, shot)` |
 | `trajectory/readout_times_ms` | `(readout,)` | `(readout,)` |
-| `trajectory/weights`, `trajectory/noise_scale` | scalar, `(shot, phase)`, or `(shot, phase, readout)` | scalar, `(phase, shot)`, or `(readout, phase, shot)` |
-| `nonlinearity/values` | `(kz, ky, kx, 3)` | `(3, kx, ky, kz)` |
+| `trajectory/weights`, `trajectory/noise_scale` | Scalar, `(shot, phase)`, or `(shot, phase, readout)` | Scalar, `(phase, shot)`, or `(readout, phase, shot)` |
 
-Provide either full `kspace` or compact `phase_encode` plus `readout_direction`. The compact representation expands as `phase_encode[:, phase, shot] + readout[sample] * readout_direction`. `phase` means successive echo/readout lines within a shot, not an index in a Cartesian phase-encode grid; arbitrary nonuniform phase encodes are supported. Samples flatten with coordinate first, then readout, phase, shot.
+Use either full `times_ms`, or `echo_times_ms` with optional signed `readout_times_ms` offsets. The two timing forms cannot be combined, and their resulting decay times must be nonnegative. `times_ms` and `echo_times_ms` also accept scalar, per-line or full sample arrays. With neither timing form, CLI timing settings apply.
 
-For compact files, `readout` can be replaced by a scalar `readout_length`: this generates `(0:n-1 - floor(n/2))/n`. An explicit readout vector permits other extents, oversampling and polarity. If `readout_length` is also stored alongside coordinates, it must agree with their dimensions.
+Omitted noise scales are one. Omitted weights follow `--density-compensation`; store explicit ones or select `none` for unit weights. If `metadata/matrix_size` is present, it must match the target dimensions after applying `--traj-axes`.
 
-Timing can be full `times_ms`, or `echo_times_ms` plus optional signed `readout_times_ms` offsets. Their sum must be nonnegative. With neither timing form, CLI timing defaults apply. Echo times can be a scalar, per-line array, or full sample array. The two timing forms cannot be combined. Omitted weights are estimated by the default density compensation mode; omitted noise scales are one. Store explicit unit weights to request them under `auto`, or use `--density-compensation none`. If `metadata/matrix_size` is present, it must match target dimensions after `--traj-axes`, to avoid misinterpreting normalized frequencies.
+### Nonlinearity atlases
 
-For example, in Julia:
+For NIfTI input, use an array of shape `(nx, ny, nz, 3)`. Its spatial affine is ignored because this is a k-space vector field. Components are output xyz.
+
+For HDF5 input, use the same root version attribute as an acquisition file, with:
+
+| Field | Meaning |
+| --- | --- |
+| `nonlinearity` attribute `units` | Required: `"cycles_per_voxel"`. |
+| `nonlinearity` attribute `mode` | `displacement` or `absolute`; defaults to `displacement`. |
+| `nonlinearity/values` | HDF5 shape `(kz, ky, kx, 3)`; Julia shape `(3, kx, ky, kz)`. |
+| `nonlinearity/lower` | Optional three-element lower coordinate bound; default `(-0.5, -0.5, -0.5)`. |
+| `nonlinearity/upper` | Optional three-element upper coordinate bound; default `(0.5, 0.5, 0.5)`. |
+
+Each grid axis spans its bounds, including both endpoints, and must contain at least two points. NIfTI atlases always use the default bounds. Coordinates outside the domain are rejected.
+
+Values specify an offset in `displacement` mode or the transformed coordinate in `absolute` mode. Trilinear interpolation supports coarse control grids and dense maps. One HDF5 file can contain both a trajectory and an atlas; select both explicitly with `--traj-file acquisition.h5 --k-atlas acquisition.h5`.
+
+### Write supplementary files in Julia
+
+A compact Cartesian acquisition with z readout, eight x phase encodes and four y phase encodes:
 
 ```julia
 using LFDown
@@ -104,44 +255,72 @@ phase_encode = zeros(3, 8, 4)  # coordinate, phase, shot
 phase_encode[1, :, :] .= collect(-4:3) ./ 8
 phase_encode[2, :, :] .= reshape(collect(-2:1) ./ 4, 1, 4)
 echo_times = repeat(reshape(collect(0:7) .* 5.0, 8, 1), 1, 4)
+
 write_acquisition("acquisition.h5";
-    phase_encode=phase_encode, readout_length=32,
-    readout_direction=[0.0, 0.0, 1.0], echo_times_ms=echo_times)
+    phase_encode=phase_encode,
+    readout_length=32,
+    readout_direction=[0.0, 0.0, 1.0],
+    echo_times_ms=echo_times)
 ```
 
-`write_acquisition` can also write full coordinates, sample weights/noise scales, metadata and an atlas. It validates trajectories before installing the output and refuses to overwrite an existing file. One HDF5 file may contain both a trajectory and a nonlinearity group; select both explicitly with `--traj-file acquisition.h5 --k-atlas acquisition.h5`.
-
-## K-space nonlinearity fields
-
-`--k-atlas` accepts an LFDown HDF5 file or a 4D NIfTI with shape `(nx, ny, nz, 3)`. Values are displacements by default, or transformed absolute coordinates with `--k-atlas-mode absolute`. HDF5 stores its default mode in the `nonlinearity` group's `mode` attribute. NIfTI spatial affines are ignored for these k-space fields.
-
-Each grid axis spans [-0.5, 0.5], including both endpoints. HDF5 may override this domain using three-element datasets `nonlinearity/lower` and `nonlinearity/upper`. Coordinates outside the atlas domain are rejected. Trilinear interpolation makes coarse control grids useful for smooth distortions while also permitting dense voxelwise k-space maps. The field acts on nominal k, before shift and jitter. Jitter defaults to the plane perpendicular to the nominal readout direction (`--jitter-axes auto`), with one independent offset per readout line. Compact HDF5 files provide this direction explicitly; otherwise it is inferred from each readout’s endpoints. For Cartesian acquisitions the readout axis is preserved exactly. Use `--jitter-axes xy` (or another subset of target xyz) to override the plane, or `xyz` for a deliberately unrestricted perturbation. Text/full-array trajectories with a single sample per readout need an explicit direction or axis override when jitter is enabled. `jitter_std` is the standard deviation along each phase-encoding direction. The example uses a small 0.0001 cycles/voxel; the default remains zero. Atlas axes/components are output xyz; `--traj-axes` only permutes the trajectory.
-
-A smooth scaling field, saved to HDF5:
+A coarse atlas that scales kx by 1.02:
 
 ```julia
 using LFDown
 
 values = zeros(5, 5, 5, 3)
+
 for z in 1:5, y in 1:5, x in 1:5
     kx = (x - 1) / 4 - 0.5
     values[x, y, z, 1] = 0.02 * kx
 end
+
 write_acquisition("nonlinearity.h5"; atlas=KSpaceAtlas(values))
 ```
 
-## Code and checks
+`write_acquisition` also accepts full coordinates, sample fields and metadata. It validates trajectories before installing the output and refuses to overwrite an existing file.
 
-- `validation.jl`: shared argument checks.
-- `trajectory.jl`: trajectory definitions, generators, text loading and timing.
-- `hdf5.jl`: structured acquisitions and nonlinearity file I/O.
-- `perturbation.jl`: coordinate shifts, jitter and atlas interpolation.
-- `acquisition.jl`: relaxation and receiver noise.
-- `downsample.jl`: Fourier operators and the degradation pathway.
-- `LFDown.jl`, `io.jl`, `cli.jl`: NIfTI processing, file naming and command line interface.
+## Acquisition model and limits
+
+The degradation pathway runs these steps in order:
+
+1. Load or generate the nominal sampling coordinates in acquisition order.
+2. Apply the k-space atlas, fixed shift and phase-encoding jitter to obtain actual coordinates.
+3. Fourier-sample the high-resolution image at those actual coordinates.
+4. Multiply samples by `exp(-time_ms / T2_ms)`.
+5. Add complex Gaussian receiver noise.
+6. Backproject at nominal coordinates, with the selected weights, and optionally take magnitude.
+
+### Fourier sampling and normalization
+
+Grid-aligned sampling uses FFTW; other coordinates use NFFT.jl. Input and output coordinates are related through the matched physical FOV. Samples outside the input Nyquist range are rejected; frequencies outside the output Nyquist range alias onto the output grid.
+
+The acquisition scale is `sqrt(Nout)/Nin`; the backprojection scale is `sqrt(Nout)/sum(weights)`, where N is the spatial voxel count. Full Cartesian sampling preserves constant image intensity across resolution changes, with no volume-count scale factor for 4D data.
+
+### Relaxation and noise
+
+Relaxation attenuates signal, not thermal receiver noise. It changes local SNR across k-space. A supplied `noise_scale` models heteroscedastic receiver samples, while sampling density and reconstruction weights shape the reconstructed noise covariance. T2 decay alone does not make the absolute variance of additive receiver noise depend on echo time.
+
+### Scope
+
+The scalar T2 models additional monoexponential decay. It does not perform a tissue-specific contrast conversion. Stimulated echoes, RF/B1 imperfections, coil sensitivities and pre-existing high-field image noise are not separately modelled. Registration, motion correction and relaxation correction are outside this pathway.
+
+## Code layout and checks
+
+| File | Responsibility |
+| --- | --- |
+| `src/validation.jl` | Shared argument checks. |
+| `src/trajectory.jl` | Trajectory definitions, generators, text loading and timing. |
+| `src/hdf5.jl` | Acquisition and nonlinearity file I/O. |
+| `src/perturbation.jl` | Coordinate shifts, jitter and atlas interpolation. |
+| `src/acquisition.jl` | Relaxation and receiver noise. |
+| `src/downsample.jl` | Fourier operators and the degradation pathway. |
+| `src/LFDown.jl`, `src/io.jl`, `src/cli.jl` | NIfTI processing, file naming and CLI. |
+
+Run the checks with:
 
 ```sh
 julia --project=. test/runtests.jl
 ```
 
-The Julia tests compare forward/adjoint sampling with a direct Fourier transform, check odd/even Cartesian grids, intensity and noise normalization, density compensation and supplied weights, encoding perturbations, relaxation/noise ordering, HDF5 round trips, and NIfTI/CLI output.
+The tests cover direct-Fourier comparisons, odd/even Cartesian grids, intensity and noise normalization, density compensation, encoding perturbations, relaxation/noise ordering, HDF5 round trips and NIfTI/CLI output.
