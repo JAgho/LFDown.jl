@@ -20,7 +20,12 @@ function ensure_outpath(inpath::String; outdir::Union{Nothing,String}, suffix::S
     if explicit_out !== nothing
         return explicit_out
     end
-    od = outdir === nothing ? dirname(inpath) : outdir
+    if outdir === nothing
+        od = dirname(inpath)
+    else
+        od = outdir
+    end
+
     mkpath(od)
 
     base = basename(inpath)

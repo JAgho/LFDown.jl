@@ -6,7 +6,7 @@
 # This is enough for an orientation/equivalence check (with tolerance).
 #
 # NIfTI headers can define transforms using sform (srow_*) or qform (quaternions).
-# Many tools prioritize one or the other depending on codes and conventions. :contentReference[oaicite:3]{index=3}
+# Many tools prioritize one or the other depending on codes and conventions.
 
 """
 Return 4x4 affine matrix from NIfTI header.
@@ -36,19 +36,17 @@ function affine_from_header(hdr)::Matrix{Float64}
     # Try qform
     qform_code = getproperty(hdr, :qform_code)
     if qform_code !== nothing && qform_code > 0
-        b = Float64(getproperty(hdr, :quatern_b) === nothing ? 0.0 : hdr.quatern_b)
-        c = Float64(getproperty(hdr, :quatern_c) === nothing ? 0.0 : hdr.quatern_c)
-        d = Float64(getproperty(hdr, :quatern_d) === nothing ? 0.0 : hdr.quatern_d)
+        b = header_float(hdr, :quatern_b)
+        c = header_float(hdr, :quatern_c)
+        d = header_float(hdr, :quatern_d)
         a = sqrt(max(0.0, 1.0 - (b*b + c*c + d*d)))
 
-        qoffset_x = Float64(getproperty(hdr, :qoffset_x) === nothing ? 0.0 : hdr.qoffset_x)
-        qoffset_y = Float64(getproperty(hdr, :qoffset_y) === nothing ? 0.0 : hdr.qoffset_y)
-        qoffset_z = Float64(getproperty(hdr, :qoffset_z) === nothing ? 0.0 : hdr.qoffset_z)
+        qoffset_x = header_float(hdr, :qoffset_x)
+        qoffset_y = header_float(hdr, :qoffset_y)
+        qoffset_z = header_float(hdr, :qoffset_z)
 
         pixdim = getproperty(hdr, :pixdim)
-        dx = pixdim === nothing ? 1.0 : Float64(pixdim[2])
-        dy = pixdim === nothing ? 1.0 : Float64(pixdim[3])
-        dz = pixdim === nothing ? 1.0 : Float64(pixdim[4])
+        dx, dy, dz = voxel_sizes(hdr)
 
         qfac = 1.0
         if pixdim !== nothing && length(pixdim) >= 1
@@ -75,12 +73,11 @@ function affine_from_header(hdr)::Matrix{Float64}
     end
 
     # fallback
-    pixdim = getproperty(hdr, :pixdim)
-    dx = pixdim === nothing ? 1.0 : Float64(pixdim[2])
-    dy = pixdim === nothing ? 1.0 : Float64(pixdim[3])
-    dz = pixdim === nothing ? 1.0 : Float64(pixdim[4])
+    dx, dy, dz = voxel_sizes(hdr)
     A = Matrix{Float64}(I, 4, 4)
-    A[1,1] = dx; A[2,2] = dy; A[3,3] = dz
+    A[1,1] = dx
+    A[2,2] = dy
+    A[3,3] = dz
     return A
 end
 
@@ -96,4 +93,14 @@ function voxel_sizes(hdr)
         return (1.0, 1.0, 1.0)
     end
     return (Float64(pixdim[2]), Float64(pixdim[3]), Float64(pixdim[4]))
+end
+
+function header_float(hdr, field::Symbol)
+    value = getproperty(hdr, field)
+
+    if value === nothing
+        return 0.0
+    end
+
+    return Float64(value)
 end

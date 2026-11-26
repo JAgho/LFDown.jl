@@ -3,56 +3,64 @@ module LFDown
 using NIfTI
 using Glob
 using LinearAlgebra
+using FFTW
+using NFFT
+using NFFTTools
+using Random
+using HDF5
 
-export run_cli
+export run_cli, downsample_fourier, downsample_trajectory, Trajectory, KSpaceAtlas
+export write_acquisition
 
-
+include("validation.jl")
 include("io.jl")
-
 include("orientation.jl")
-
 include("crop.jl")
-
-include("downsample.jl")
-
 include("trajectory.jl")
-
+include("perturbation.jl")
+include("hdf5.jl")
+include("acquisition.jl")
+include("downsample.jl")
 include("nifti_headers.jl")
+
 # -------------------------
 # Main processing
 # -------------------------
 
 function process_one(infile::String, target_nii, traj, traj_axes::String;
-                     outpath::String, enforce_voxel_size::Bool=true)
-
+                     outpath::String, strategy::Symbol=:cartesian_nyquist, kwargs...)
     nii = niread(infile)
 
+    if ndims(nii) ∉ (3, 4)
+        throw(ArgumentError("Input NIfTI must be 3D or 4D."))
+    end
 
-    # crop/pad to match target dims
-    target_dims = (size(target_nii.raw, 1), size(target_nii.raw, 2), size(target_nii.raw, 3))
+    target_dims = ntuple(d -> size(target_nii, d), 3)
+    in_pix = voxel_sizes(nii.header)
+    tgt_pix = voxel_sizes(target_nii.header)
 
-    in_pix  = voxel_size(nii.header)
-    tgt_pix = voxel_size(target_nii.header)
-    
-    data_matched = match_xyz_fov(
-        nii.raw,
-        (Float64(in_pix[1]),  Float64(in_pix[2]),  Float64(in_pix[3])),
-        target_dims,
-        (Float64(tgt_pix[1]), Float64(tgt_pix[2]), Float64(tgt_pix[3]));
-        rounding = :round,
-        tolerance_mm = 1.5,
-    )
-    
-    println("Matched dims for $(infile): ", size(nii.raw), " -> ", size(data_matched))
+    data_matched = match_xyz_fov(Array(nii), in_pix, target_dims, tgt_pix;
+        rounding=:round, tolerance_mm=1.5)
+    println("Matched dims for $(infile): ", size(nii), " -> ", size(data_matched))
 
-    # 4) downsample (dummy hook)
-    data_down = downsample_fourier(data_matched, target_dims)
+    data_down = downsample_fourier(data_matched, target_dims; strategy=strategy, traj=traj, kwargs...)
 
-    # 5) save
-    new_hdr = with_dim4_and_type(target_nii.header; dim4=size(data_down, 4))
-    #println("sum of first volume: ", sum(data_down[:,:,:,1]), "sum of second volume: ", sum(data_down[:,:,:,2]))
-    outnii = NIVolume(new_hdr, target_nii.extensions, data_down)
-    niwrite(outpath, outnii)
+    if strategy == :dummy
+        return nothing
+    end
+
+    new_hdr = with_dim4_and_type(target_nii.header; dim4=size(data_down, 4), outtype=eltype(data_down))
+
+    # The data have already been scaled on input; do not apply the target's scaling.
+    new_hdr.scl_slope = 1
+    new_hdr.scl_inter = 0
+
+    if ndims(data_down) == 4
+        new_hdr.pixdim = set_ntuple_index(new_hdr.pixdim, 5, nii.header.pixdim[5])
+    end
+
+    mkpath(dirname(abspath(outpath)))
+    niwrite(outpath, NIVolume(new_hdr, target_nii.extensions, data_down))
     return outpath
 end
 
@@ -62,37 +70,84 @@ end
 
 function run_cli(parsed_args::Dict{String,Any})
     inputs = expand_inputs(get(parsed_args, "input", nothing), get(parsed_args, "glob", nothing))
+    validate_cli_args(parsed_args, inputs)
 
-    target_path = parsed_args["target"]
-    target_nii = niread(target_path)
+    strategy = Symbol(get(parsed_args, "strategy", "trajectory"))
+    target_nii = niread(parsed_args["target"])
 
-    traj_axes = validate_axes_perm(parsed_args["traj_axes"])
-    traj = load_trajectory(get(parsed_args, "traj_file", nothing), get(parsed_args, "traj_spec", nothing))
+    if ndims(target_nii) ∉ (3, 4)
+        throw(ArgumentError("Target NIfTI must be 3D or 4D."))
+    end
 
-    suffix = parsed_args["suffix"]
+    target_dims = ntuple(d -> size(target_nii, d), 3)
+    traj_axes = validate_axes_perm(get(parsed_args, "traj_axes", "xyz"))
+    trajfile = get(parsed_args, "traj_file", nothing)
+    trajspec = get(parsed_args, "traj_spec", nothing)
+    traj = nothing
+
+    if strategy == :trajectory
+        traj = load_trajectory(trajfile, trajspec, target_dims;
+            traj_axes=traj_axes, readout_length=get(parsed_args, "readout_length", nothing))
+    end
+
+    atlas_path = get(parsed_args, "k_atlas", nothing)
+    atlas_mode = get(parsed_args, "k_atlas_mode", nothing)
+
+    if atlas_mode !== nothing
+        atlas_mode = Symbol(atlas_mode)
+    end
+
+    atlas = load_k_atlas(atlas_path; mode=atlas_mode)
+    shift = get(parsed_args, "k_shift", [0.0, 0.0, 0.0])
+    seed = get(parsed_args, "seed", nothing)
+
+    if seed === nothing
+        rng = Random.default_rng()
+    else
+        rng = MersenneTwister(seed)
+    end
+
+    suffix = get(parsed_args, "suffix", "_downsampled")
     outdir = get(parsed_args, "outdir", nothing)
     explicit_out = get(parsed_args, "output", nothing)
 
-    # If multiple inputs, explicit --output doesn't make sense
-    if length(inputs) > 1 && explicit_out !== nothing
-        error("When multiple inputs are provided (via --glob), do not use --output. Use --outdir and --suffix instead.")
+    protected_paths = vcat(inputs, [parsed_args["target"]])
+
+    for path in (trajfile, atlas_path)
+        if path !== nothing
+            push!(protected_paths, path)
+        end
     end
 
-    enforce_voxel = !get(parsed_args, "allow_voxel_mismatch", false)
-
     outputs = String[]
+
     for f in inputs
         outpath = ensure_outpath(f; outdir=outdir, suffix=suffix, explicit_out=explicit_out)
-        push!(outputs, process_one(f, target_nii, traj, traj_axes; outpath=outpath, enforce_voxel_size=enforce_voxel))
+        validate_output_path(outpath, protected_paths)
+
+        output = process_one(f, target_nii, traj, traj_axes; outpath=outpath, strategy=strategy,
+            t2_ms=get(parsed_args, "t2", 100.0),
+            echo_spacing_ms=get(parsed_args, "echo_spacing", 5.0),
+            echo_train_length=get(parsed_args, "echo_train_length", 32),
+            first_echo_ms=get(parsed_args, "first_echo_time", 0.0),
+            density_compensation=Symbol(get(parsed_args, "density_compensation", "auto")),
+            density_iterations=get(parsed_args, "density_iterations", 10),
+            k_shift=shift, jitter_std=get(parsed_args, "jitter_std", 0.0), k_atlas=atlas,
+            jitter_axes=get(parsed_args, "jitter_axes", "auto"),
+            noise_std=get(parsed_args, "noise_std", 0.0), rng=rng,
+            magnitude=!get(parsed_args, "complex_output", false))
+
+        if output !== nothing
+            push!(outputs, output)
+        end
     end
 
     println("Wrote $(length(outputs)) file(s):")
     for o in outputs
         println("  ", o)
     end
+
+    return outputs
 end
-
-
-
 
 end # module LFDown

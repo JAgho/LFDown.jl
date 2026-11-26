@@ -39,7 +39,13 @@ Set dim[i] (1-based) in an NTuple, returning a new NTuple.
 Works for both NTuple{8,Int16} (NIfTI1) and NTuple{8,Int64} (NIfTI2).
 """
 @inline function set_ntuple_index(t::NTuple{N,Ti}, i::Int, v) where {N,Ti}
-    return ntuple(k -> (k == i ? convert(Ti, v) : t[k]), N)
+    return ntuple(N) do k
+        if k == i
+            return convert(Ti, v)
+        end
+
+        return t[k]
+    end
 end
 
 """
@@ -82,7 +88,11 @@ function with_dim4_and_type(
 )
     dim4 < 1 && error("dim4 must be >= 1, got $(dim4)")
 
-    h = copy ? deepcopy(hdr) : hdr
+    if copy
+        h = deepcopy(hdr)
+    else
+        h = hdr
+    end
 
     # Update dim[5] (4th data dimension)
     d = getfield(h, :dim)
